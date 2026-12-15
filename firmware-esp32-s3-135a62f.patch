@@ -1,0 +1,204 @@
+Base-commit: 135a62f8cde72412288e4b7e75b24f3b69287c01
+
+diff --git a/ESP32_S3_Code.ino b/ESP32_S3_Code.ino
+index e9d0c85..0f494c7 100644
+--- a/ESP32_S3_Code.ino
++++ b/ESP32_S3_Code.ino
+@@ -1,5 +1,7 @@
+ #include <Arduino_GFX_Library.h>
+ #include <HardwareSerial.h>
++#include <esp_timer.h>
++#include "src/core/cluster_security/firmware_bridge.h"
+ #include <math.h>
+ #include <string.h>
+ #define DISP 42
+@@ -56,7 +58,6 @@ int fuelPercent = 0;
+ int mpuOK = 0;
+ int lightOK = 0;
+ bool dataReceived = false;
+-unsigned long lastPacketTime = 0;
+ 
+ // PHONE DATA (from APP packets)
+ 
+@@ -74,10 +75,8 @@ int  appDist = 0;                // metres to next turn
+ int  appEta = 0;                 // minutes
+ long appRemain = 0;              // metres left
+ int  appBuzz = 50;
+-int  appRange = 0;               // km, calculated by the ESP32
+ char appStreet[24] = "";
+ bool appSeen = false;
+-unsigned long lastAppTime = 0;
+ 
+ // SIMULATED VALUES (battery / rpm / odometer)
+ 
+@@ -118,8 +117,8 @@ int shownTurnIcon = -2;
+ 
+ // UART BUFFER
+ 
+-char rxBuffer[220];
+-int rxIndex = 0;
++motosync::UartRecordValidator uart(motosync::UartValidationConfig::esp32_bridge());
++motosync::UartBridgeFreshness bridge(motosync::bridge_data_ms, motosync::bridge_app_ms);
+ 
+ // BACKLIGHT - ORIGINAL WORKING METHOD
+ 
+@@ -363,77 +362,41 @@ void drawStaticDashboard() {
+   textAt(25, 450, 1, GREY, "ECO MODE");
+ }
+ 
+-//  PARSE ONE LINE
+-
+-void handleLine(char *line) {
+-  if (strncmp(line, "DATA,", 5) == 0) {
+-    float _ax, _ay, _az, _gx, _gy, _gz, _t, _lux, _spd;
+-    double _lat, _lon;
+-    int _fix, _snd, _fraw, _fpct, _mpu, _light;
+-
+-    int parsed = sscanf(
+-      line,
+-      "DATA,%f,%f,%f,%f,%f,%f,%f,%f,%lf,%lf,%f,%d,%d,%d,%d,%d,%d",
+-      &_ax, &_ay, &_az, &_gx, &_gy, &_gz, &_t, &_lux,
+-      &_lat, &_lon, &_spd, &_fix, &_snd, &_fraw, &_fpct, &_mpu, &_light
+-    );
+-
+-    if (parsed == 17) {
+-      ax = _ax; ay = _ay; az = _az;
+-      gx = _gx; gy = _gy; gz = _gz;
+-      sensorTemp = _t; lux = _lux;
+-      latitude = _lat; longitude = _lon;
+-      speedKmph = _spd; gpsFix = _fix; soundValue = _snd;
+-      fuelRaw = _fraw; fuelPercent = _fpct;
+-      mpuOK = _mpu; lightOK = _light;
+-      dataReceived = true;
+-      lastPacketTime = millis();
+-    }
+-  }
+-  else if (strncmp(line, "APP,", 4) == 0) {
+-    int ble, dir, dist, eta, buzz, range;
+-    long remain;
+-    int pos = 0;
+-
+-    // street is everything after the 7th comma (it may contain commas)
+-    int parsed = sscanf(line, "APP,%d,%d,%d,%d,%ld,%d,%d,%n",
+-                        &ble, &dir, &dist, &eta, &remain, &buzz, &range, &pos);
+-
+-    if (parsed == 7 && pos > 0) {
+-      appBle = ble;
+-      appDir = dir;
+-      appDist = dist;
+-      appEta = eta;
+-      appRemain = remain;
+-      appBuzz = buzz;
+-      appRange = range;
+-      strncpy(appStreet, line + pos, sizeof(appStreet) - 1);
+-      appStreet[sizeof(appStreet) - 1] = '\0';
+-      appSeen = true;
+-      lastAppTime = millis();
+-    }
+-  }
+-}
+-
+-// RECEIVE UART DATA
+-
++// Publish only complete accepted records, owned by loop().
+ void receiveSensorData() {
+-  while (LinkSerial.available()) {
+-    char c = LinkSerial.read();
++  for (unsigned read = 0; read < 512 && LinkSerial.available(); ++read) {
++    const int byte = LinkSerial.read();
++    if (byte < 0) break;
++    const auto frame = uart.push(static_cast<char>(byte));
++    if (frame.record || frame.app) bridge.receive(frame, esp_timer_get_time() / 1000);
++  }
+ 
+-    if (c == '\n') {
+-      rxBuffer[rxIndex] = '\0';
+-      handleLine(rxBuffer);
+-      rxIndex = 0;
+-    }
+-    else if (c != '\r') {
+-      if (rxIndex < (int)sizeof(rxBuffer) - 1) {
+-        rxBuffer[rxIndex++] = c;
+-      } else {
+-        rxIndex = 0;     // line too long: throw it away
+-      }
+-    }
++  bridge.poll(esp_timer_get_time() / 1000);
++  dataReceived = bridge.vehicle().is_valid();
++  appSeen = bridge.app().is_valid();
++
++  const auto& data = bridge.vehicle().value;
++  if (dataReceived) {
++    ax = static_cast<float>(data.ax); ay = static_cast<float>(data.ay); az = static_cast<float>(data.az);
++    gx = static_cast<float>(data.gx); gy = static_cast<float>(data.gy); gz = static_cast<float>(data.gz);
++    sensorTemp = static_cast<float>(data.temperature); lux = static_cast<float>(data.lux);
++    latitude = data.latitude; longitude = data.longitude;
++    speedKmph = static_cast<float>(data.speed); soundValue = data.sound;
++    fuelRaw = static_cast<int>(data.fuel_raw); fuelPercent = static_cast<int>(data.fuel_percent);
+   }
++  gpsFix = dataReceived && data.gps_fix;
++  mpuOK = dataReceived && data.mpu_ok;
++  lightOK = dataReceived && data.light_ok;
++
++  const auto& app = bridge.app().value;
++  appBle = appSeen && app.ble_connected;
++  const bool guidance = appBle && app.direction != DIR_OFF;
++  appDir = guidance ? app.direction : DIR_OFF;
++  appDist = guidance ? app.distance : 0;
++  appEta = guidance ? app.eta : 0;
++  appRemain = guidance ? app.remaining : 0;
++  if (appSeen) appBuzz = app.buzz;
++  strcpy(appStreet, guidance ? app.street.data() : "");
+ }
+ 
+ // SIMULATED SPEED / REAL GPS SPEED
+@@ -472,7 +435,7 @@ void updateDemoValues() {
+   }
+ 
+   
+-  rangeKm = appSeen ? appRange : fuelPercent * 3.0f;
++  rangeKm = dataReceived ? fuelPercent * 3.0f : 0;
+ }
+ 
+ // UPDATE TEXT ONLY WHEN VALUE CHANGES
+@@ -505,11 +468,8 @@ const char *turnName(int dir) {
+ 
+ void updateDashboardValues() {
+   char buf[40];
+-  unsigned long now = millis();
+-
+-  // Phone is "live" if APP packets are arriving AND the ESP32 says BLE is connected
+-  bool uartAppFresh = appSeen && (now - lastAppTime < 3000);
+-  bool phoneOK = uartAppFresh && appBle;
++  // APP freshness indicates bridge health; DIR_OFF carries navigation expiry.
++  bool phoneOK = appSeen && appBle;
+   int effDir = phoneOK ? appDir : DIR_OFF;
+ 
+   // SPEED ARC
+@@ -534,7 +494,7 @@ void updateDashboardValues() {
+   updateTextIfChanged(635, 120, 3, CYAN, BG, buf, oldBatteryText, sizeof(oldBatteryText));
+ 
+   // RANGE ARC
+-  updateSmallGauge(660, 300, fuelPercent, previousRange, CYAN);
++  updateSmallGauge(660, 300, dataReceived ? fuelPercent : 0, previousRange, CYAN);
+   if (dataReceived) snprintf(buf, sizeof(buf), "%.0f", rangeKm);
+   else strcpy(buf, "--");
+   padRight(buf, 4, sizeof(buf));
+@@ -559,7 +519,7 @@ void updateDashboardValues() {
+   updateTextIfChanged(30, 385, 2, CYAN, PANEL, buf, oldDistanceText, sizeof(oldDistanceText));
+ 
+   // Street name (top, next to NAVIGATION)
+-  if (phoneOK) snprintf(buf, sizeof(buf), "%s", appStreet);
++  if (effDir != DIR_OFF) snprintf(buf, sizeof(buf), "%s", appStreet);
+   else buf[0] = '\0';
+   padRight(buf, 20, sizeof(buf));
+   updateTextIfChanged(185, 72, 2, WHITE, BG, buf, oldStreetText, sizeof(oldStreetText));
+@@ -597,7 +557,7 @@ void updateDashboardValues() {
+   updateTextIfChanged(650, 445, 2, WHITE, PANEL, buf, oldTempText, sizeof(oldTempText));
+ 
+   // LINK STATUS (ESP32 <-> S3 UART)
+-  bool linkOK = dataReceived && (now - lastPacketTime < 2000);
++  bool linkOK = dataReceived;
+   updateTextIfChanged(620, 20, 2, linkOK ? GREEN : RED, BG,
+                       linkOK ? "LINK OK" : "NO LINK",
+                       oldLinkStatus, sizeof(oldLinkStatus));

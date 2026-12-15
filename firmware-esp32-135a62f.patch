@@ -1,0 +1,406 @@
+Base-commit: 135a62f8cde72412288e4b7e75b24f3b69287c01
+
+diff --git a/ESP32_Code.ino b/ESP32_Code.ino
+index 09bf61a..e4bb45a 100644
+--- a/ESP32_Code.ino
++++ b/ESP32_Code.ino
+@@ -1,4 +1,6 @@
+ #include <Wire.h>
++#include <esp_timer.h>
++#include "src/core/cluster_security/firmware_bridge.h"
+ #include <Adafruit_MPU6050.h>
+ #include <Adafruit_Sensor.h>
+ #include <BH1750.h>
+@@ -6,6 +8,14 @@
+ #include <BLEDevice.h>
+ #include <BLEServer.h>
+ #include <BLEUtils.h>
++#if !defined(CONFIG_BLUEDROID_ENABLED) || defined(CONFIG_NIMBLE_ENABLED)
++#error "MotoSync bridge candidate requires the Arduino ESP32 Bluedroid GATT event hook"
++#endif
++
++// Explicit legacy bench opt-in. F4 enrollment/authentication remains a deployment gate.
++#ifndef MOTOSYNC_ENABLE_LEGACY_BLE_TEST
++#define MOTOSYNC_ENABLE_LEGACY_BLE_TEST 0
++#endif
+ #if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
+ #include <BLE2902.h>   // needed for notify on core 2.x only
+ #endif
+@@ -46,8 +56,6 @@
+   #define MAKE_UUID(x) BLEUUID(std::string(x))
+ #endif
+ 
+-#define DIR_OFF 255
+-
+ Adafruit_MPU6050 mpu;
+ BH1750 lightMeter;
+ TinyGPSPlus gps;
+@@ -71,128 +79,98 @@ int fuelRaw = 0;
+ int fuelPercent = 0;
+ float batteryVolts = 0;
+ unsigned long lastSend = 0;
+-// Data received from the phone
+-// Written by BLE callbacks (other task), read in loop() -> volatile.
+-volatile bool bleConnected = false;
+-volatile bool appDirty = true;           // something changed, send soon
+-volatile int  appDir = DIR_OFF;          // 0..5, 255 = navigation off
+-volatile int  appDist = 0;               // metres to next turn
+-volatile int  appEta = 0;                // minutes
+-volatile uint32_t appRemain = 0;         // metres left in the trip
+-volatile int  appBuzz = 50;              // 0..100
+-volatile int  pendingTestBuzz = 0;       // 1 left, 2 right, 3 u-turn
+-volatile bool restartAdv = false;
+-char appStreet[24] = "";
++// Serialized with the short GATT event handler. Only loop() owns the motors.
++motosync::FirmwareNavigationBridge phone(motosync::bridge_ble_deadlines);
++std::optional<motosync::ConnectionId> phoneConnection;
++uint16_t nativeConnection = 0;  // Bluedroid connection handle, not a peer identity
++bool appDirty = true;
++bool restartAdv = false;
+ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+ 
+ BLEServer *bleServer = nullptr;
+ BLECharacteristic *chNav, *chStreet, *chBuzz, *chTest;
+ BLECharacteristic *chFuel, *chBattery, *chAlert, *chTrip;
+ 
+-unsigned long buzzOffAt[2] = {0, 0};
+-
+-//  Helpers
+-
+-// The S3 font only has plain ASCII. Keep printable chars, turn each
+-// non-ASCII (UTF-8) character into one '?'.
+-void sanitizeStreet(const uint8_t *src, size_t n, char *out, size_t cap) {
+-  size_t o = 0;
+-  for (size_t i = 0; i < n && o + 1 < cap; i++) {
+-    uint8_t c = src[i];
+-    if (c >= 0x20 && c <= 0x7E) out[o++] = (char)c;
+-    else if (c >= 0xC0) out[o++] = '?';        // start of a multi-byte char
+-    // 0x80..0xBF continuation bytes and control chars are skipped
+-  }
+-  out[o] = '\0';
+-}
++int64_t buzzOffAt[2] = {0, 0};
+ 
+-void resetNavState() {
+-  portENTER_CRITICAL(&mux);
+-  appDir = DIR_OFF;
+-  appDist = 0;
+-  appEta = 0;
+-  appRemain = 0;
+-  appStreet[0] = '\0';
+-  portEXIT_CRITICAL(&mux);
+-  appDirty = true;
++motosync::MonotonicMilliseconds monotonicMs() {
++  return esp_timer_get_time() / 1000;
+ }
+ 
+-void buzzPulse(int which) {
+-  // Pulse length grows with the strength set in the app (60..360 ms)
+-  unsigned long ms = 60 + (unsigned long)appBuzz * 3;
+-  unsigned long now = millis();
++void buzzPulse(int which, int strength) {
++  const int64_t offAt = monotonicMs() + 60 + strength * 3;
+   if ((which == 1 || which == 3) && BUZZ_LEFT_PIN >= 0) {
+     digitalWrite(BUZZ_LEFT_PIN, HIGH);
+-    buzzOffAt[0] = now + ms;
++    buzzOffAt[0] = offAt;
+   }
+   if ((which == 2 || which == 3) && BUZZ_RIGHT_PIN >= 0) {
+     digitalWrite(BUZZ_RIGHT_PIN, HIGH);
+-    buzzOffAt[1] = now + ms;
++    buzzOffAt[1] = offAt;
+   }
+ }
+ 
+-void serviceBuzz() {
+-  unsigned long now = millis();
+-  if (buzzOffAt[0] && (long)(now - buzzOffAt[0]) >= 0) {
++void serviceBuzz(bool cancel) {
++  const auto now = monotonicMs();
++  if (buzzOffAt[0] && (cancel || now >= buzzOffAt[0])) {
+     if (BUZZ_LEFT_PIN >= 0) digitalWrite(BUZZ_LEFT_PIN, LOW);
+     buzzOffAt[0] = 0;
+   }
+-  if (buzzOffAt[1] && (long)(now - buzzOffAt[1]) >= 0) {
++  if (buzzOffAt[1] && (cancel || now >= buzzOffAt[1])) {
+     if (BUZZ_RIGHT_PIN >= 0) digitalWrite(BUZZ_RIGHT_PIN, LOW);
+     buzzOffAt[1] = 0;
+   }
+ }
+ 
+-//  BLE callbacks
+-
+-class ServerCb : public BLEServerCallbacks {
+-  void onConnect(BLEServer *) override {
+-    bleConnected = true;
+-    appDirty = true;
+-    Serial.println("BLE: phone connected");
+-  }
+-  void onDisconnect(BLEServer *) override {
+-    bleConnected = false;
+-    resetNavState();
+-    restartAdv = true;               // restart advertising from loop()
+-    Serial.println("BLE: phone disconnected");
+-  }
+-};
+-
+-class WriteCb : public BLECharacteristicCallbacks {
+-  void onWrite(BLECharacteristic *c) override {
+-    const uint8_t *d = c->getData();
+-    size_t n = c->getLength();
+-    if (d == nullptr) return;
+-
+-    if (c == chNav && n >= 3) {
+-      appDir = d[0];
+-      appDist = d[1] | (d[2] << 8);
++// Consume direct writes while their native event is live. No work is posted
++// with an untagged characteristic or a mutable characteristic value.
++void handleGattEvent(esp_gatts_cb_event_t event, esp_gatt_if_t, esp_ble_gatts_cb_param_t *param) {
++  if (event == ESP_GATTS_CONNECT_EVT) {
++    portENTER_CRITICAL(&mux);
++    const bool occupied = phoneConnection.has_value();
++    if (!occupied) {
++      phoneConnection = phone.connect();
++      nativeConnection = param->connect.conn_id;
+       appDirty = true;
++      restartAdv = false;
+     }
+-    else if (c == chStreet) {
+-      char tmp[24];
+-      sanitizeStreet(d, n > 20 ? 20 : n, tmp, sizeof(tmp));
+-      portENTER_CRITICAL(&mux);
+-      strcpy(appStreet, tmp);
+-      portEXIT_CRITICAL(&mux);
+-      appDirty = true;
+-    }
+-    else if (c == chBuzz && n >= 1) {
+-      appBuzz = d[0] > 100 ? 100 : d[0];
+-      appDirty = true;
+-    }
+-    else if (c == chTest && n >= 1) {
+-      pendingTestBuzz = d[0];
+-    }
+-    else if (c == chTrip && n >= 6) {
+-      appEta = d[0] | (d[1] << 8);
+-      appRemain = (uint32_t)d[2] | ((uint32_t)d[3] << 8) |
+-                  ((uint32_t)d[4] << 16) | ((uint32_t)d[5] << 24);
++    const bool reject = occupied || !phoneConnection;
++    portEXIT_CRITICAL(&mux);
++    if (reject) bleServer->disconnect(param->connect.conn_id);
++    return;
++  }
++
++  if (event == ESP_GATTS_DISCONNECT_EVT) {
++    portENTER_CRITICAL(&mux);
++    if (phoneConnection && nativeConnection == param->disconnect.conn_id) {
++      phone.disconnect(*phoneConnection);
++      phoneConnection.reset();
+       appDirty = true;
++      restartAdv = true;
+     }
++    portEXIT_CRITICAL(&mux);
++    return;
+   }
+-};
++
++  // Android uses complete writes. EXEC_WRITE is a different union member.
++  if (event != ESP_GATTS_WRITE_EVT || param->write.is_prep || param->write.offset != 0) return;
++  using Kind = motosync::BlePayloadKind;
++  const auto handle = param->write.handle;
++  Kind kind = Kind::Unsupported;
++  if (handle == chNav->getHandle()) kind = Kind::Navigation;
++  else if (handle == chStreet->getHandle()) kind = Kind::Street;
++  else if (handle == chBuzz->getHandle()) kind = Kind::VibrationStrength;
++  else if (handle == chTest->getHandle()) kind = Kind::TestBuzz;
++  else if (handle == chTrip->getHandle()) kind = Kind::Trip;
++  if (kind == Kind::Unsupported) return; // Includes the existing telemetry CCCDs.
++
++  portENTER_CRITICAL(&mux);
++  if (phoneConnection && nativeConnection == param->write.conn_id) {
++    const auto result = phone.receive(*phoneConnection, kind, param->write.value,
++                                      param->write.len, monotonicMs());
++    if (result.outcome == motosync::FreshnessOutcome::Applied) appDirty = true;
++  }
++  portEXIT_CRITICAL(&mux);
++}
+ 
+ BLECharacteristic *makeChar(BLEService *svc, const char *uuid, uint32_t props, bool notify) {
+   BLECharacteristic *c = svc->createCharacteristic(MAKE_UUID(uuid), props);
+@@ -205,7 +183,6 @@ BLECharacteristic *makeChar(BLEService *svc, const char *uuid, uint32_t props, b
+ void setupBLE() {
+   BLEDevice::init(DEVICE_NAME);
+   bleServer = BLEDevice::createServer();
+-  bleServer->setCallbacks(new ServerCb());
+ 
+   BLEService *svc = bleServer->createService(MAKE_UUID(UUID_SERVICE), 30);
+ 
+@@ -221,14 +198,8 @@ void setupBLE() {
+   chBattery = makeChar(svc, UUID_BATTERY,  N, true);
+   chAlert   = makeChar(svc, UUID_ALERT,    N, true);
+ 
+-  WriteCb *cb = new WriteCb();
+-  chNav->setCallbacks(cb);
+-  chStreet->setCallbacks(cb);
+-  chBuzz->setCallbacks(cb);
+-  chTest->setCallbacks(cb);
+-  chTrip->setCallbacks(cb);
+-
+   svc->start();
++  BLEDevice::setCustomGattsHandler(handleGattEvent);
+ 
+   BLEAdvertising *adv = BLEDevice::getAdvertising();
+   adv->addServiceUUID(MAKE_UUID(UUID_SERVICE));
+@@ -285,7 +256,7 @@ void readSensors() {
+ 
+ void sendPacket() {                     // unchanged format
+   char packet[220];
+-  snprintf(packet, sizeof(packet),
++  const int written = snprintf(packet, sizeof(packet),
+     "DATA,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.6f,%.6f,%.2f,%d,%d,%d,%d,%d,%d",
+     ax, ay, az,
+     gx, gy, gz,
+@@ -301,39 +272,34 @@ void sendPacket() {                     // unchanged format
+     mpuOK ? 1 : 0,
+     lightOK ? 1 : 0
+   );
++  if (written < 0 || static_cast<size_t>(written) >= sizeof(packet)) return;
+   LinkSerial.println(packet);
+-  Serial.println(packet);
+ }
+ 
+-void sendAppPacket() {
+-  char street[24];
+-  portENTER_CRITICAL(&mux);
+-  strcpy(street, appStreet);
+-  portEXIT_CRITICAL(&mux);
+-
+-  uint32_t remain = appRemain;
++void sendAppPacket(const motosync::UartAppRecord& app) {
++  uint32_t remain = app.remaining;
+   if (remain > 99999999UL) remain = 99999999UL;
+ 
+   char packet[120];
+-  snprintf(packet, sizeof(packet),
++  const int written = snprintf(packet, sizeof(packet),
+     "APP,%d,%d,%d,%d,%lu,%d,%d,%s",
+-    bleConnected ? 1 : 0,
+-    (int)appDir,
+-    (int)appDist,
+-    (int)appEta,
++    app.ble_connected ? 1 : 0,
++    (int)app.direction,
++    (int)app.distance,
++    (int)app.eta,
+     (unsigned long)remain,
+-    (int)appBuzz,
++    (int)app.buzz,
+     fuelPercent * RANGE_PER_PERCENT,
+-    street
++    app.street.data()
+   );
++  if (written < 0 || static_cast<size_t>(written) >= sizeof(packet)) return;
+   LinkSerial.println(packet);
+-  Serial.println(packet);
+ }
+ 
+ //  Data back to the phone (BLE notify)
+ 
+-void notifyPhone() {
+-  if (!bleConnected) return;
++void notifyPhone(bool connected) {
++  if (!connected) return;
+ 
+   int range = fuelPercent * RANGE_PER_PERCENT;
+   uint8_t f[3] = { (uint8_t)fuelPercent, (uint8_t)(range & 0xFF), (uint8_t)((range >> 8) & 0xFF) };
+@@ -379,37 +345,44 @@ void setup() {
+   GPSserial.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);
+   LinkSerial.begin(115200, SERIAL_8N1, LINK_RX, LINK_TX);
+ 
++#if MOTOSYNC_ENABLE_LEGACY_BLE_TEST
+   setupBLE();
++#endif
+ 
+   Serial.println("Sensor controller + BLE bridge ready");
+ }
+ 
+ void loop() {
+-  readSensors();
+-  serviceBuzz();
+-
+-  unsigned long now = millis();
+-
+-  // Phone asked for a test buzz
+-  if (pendingTestBuzz) {
+-    int which = pendingTestBuzz;
+-    pendingTestBuzz = 0;
+-    Serial.printf("Test buzz: %d\n", which);
+-    buzzPulse(which);
+-  }
++  const auto now = millis();
++  static unsigned long lastApp = 0;
++  static unsigned long advRequestedAt = 0;
++  static bool advPending = false;
+ 
+-  // Restart advertising shortly after a disconnect
+-  static unsigned long advAt = 0;
++  portENTER_CRITICAL(&mux);
++  const auto previousDirection = phone.snapshot().direction;
++  phone.poll(monotonicMs());
++  const auto work = phone.take_haptic_work();
++  const auto app = phone.snapshot();
++  if (previousDirection != app.direction) appDirty = true;
++  const bool sendApp = (appDirty && now - lastApp >= 50) || now - lastApp >= 500;
++  if (sendApp) appDirty = false;
+   if (restartAdv) {
+     restartAdv = false;
+-    advAt = now + 300;
++    advRequestedAt = now;
++    advPending = true;
+   }
+-  if (advAt && (long)(now - advAt) >= 0) {
+-    advAt = 0;
+-    BLEDevice::startAdvertising();
+-    Serial.println("BLE: advertising again");
++  portEXIT_CRITICAL(&mux);
++
++  // Only the loop controls GPIO. Cancel old output before considering new work.
++  serviceBuzz(work.cancel);
++  if (work.pulse) buzzPulse(work.pulse, work.strength);
++
++  if (advPending && now - advRequestedAt >= 300) {
++    advPending = false;
++    if (!app.ble_connected) BLEDevice::startAdvertising();
+   }
+ 
++  readSensors();
+   // Sensor packet to S3 (every 500 ms, as before)
+   if (now - lastSend >= 500) {
+     lastSend = now;
+@@ -417,17 +390,20 @@ void loop() {
+   }
+ 
+   // Phone data to S3: immediately when it changes, and every 500 ms anyway
+-  static unsigned long lastApp = 0;
+-  if ((appDirty && now - lastApp >= 50) || now - lastApp >= 500) {
++  if (sendApp) {
+     lastApp = now;
+-    appDirty = false;
+-    sendAppPacket();
++    // Sample again after sensor I/O so a heartbeat cannot publish pre-expiry guidance.
++    portENTER_CRITICAL(&mux);
++    phone.poll(monotonicMs());
++    const auto currentApp = phone.snapshot();
++    portEXIT_CRITICAL(&mux);
++    sendAppPacket(currentApp);
+   }
+ 
+   // Fuel / battery back to the phone once a second
+   static unsigned long lastNotify = 0;
+   if (now - lastNotify >= 1000) {
+     lastNotify = now;
+-    notifyPhone();
++    notifyPhone(app.ble_connected);
+   }
+-}
+\ No newline at end of file
++}
